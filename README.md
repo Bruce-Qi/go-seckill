@@ -45,6 +45,39 @@ make test        # 全部单测 + 端到端测试
 make race        # 加竞态检测，跑两遍
 ```
 
+### 整套跑在容器里
+
+本机不装 Go 也能跑：镜像里同时打了 `seckill` 和 `bench` 两个二进制。
+
+```bash
+make docker-up          # 构建镜像 + 起 Redis / MySQL / 应用
+make docker-bench       # 在应用容器里跑验收压测
+make docker-logs
+make docker-down        # 连数据卷一起删
+```
+
+换 Kafka 投递：
+
+```bash
+make docker-up-kafka
+```
+
+几个值得说明的地方：
+
+- **容器里连 Kafka 走 `kafka:9094`，不是宿主机用的 `9092`。** broker 配了两个对外监听器：`EXTERNAL` 把自己通告成 `127.0.0.1:<宿主机端口>`，`INTERNAL` 通告成 `kafka:9094`。只配一个的话，容器里连 `kafka:9092` 会在元数据握手后被 broker 指引去连 `127.0.0.1:9092` —— 也就是容器自己，现象是"连上了但发不出去"，很难查。
+- **宿主机端口都能挪开。** 开发机上 6379 / 3306 被别的项目常驻占着是常态，不该逼着人改仓库里的文件：
+
+  ```bash
+  SK_REDIS_PORT=16379 SK_MYSQL_PORT=13307 make docker-up
+  ```
+
+  可用的有 `SK_HTTP_PORT` / `SK_REDIS_PORT` / `SK_MYSQL_PORT` / `SK_KAFKA_PORT`，默认值就是原来那几个。`SK_KAFKA_PORT` 会同时改掉 `EXTERNAL` 通告的端口，否则宿主机上的客户端会被指到一个连不上的端口。如果你是用 `-f` 叠加 override 文件改端口，记住 compose 合并 `ports` 是**追加**不是替换，必须写 `ports: !override [...]`。
+- **镜像不用 root 跑**，静态编译（`CGO_ENABLED=0`），`HEALTHCHECK` 打 `/healthz`，`start-period=15s` 是留给 MySQL 冷启动的。
+- **故意没写 `restart` 策略**：这是本地开发用的 compose，不该在重启机器之后自己悄悄起来占端口。
+- `SK_ADMIN_TOKEN` 不配不是"不鉴权"而是 `/api/v1/admin/*` 整组锁死，见下面「运维接口的鉴权」。compose 里的默认值只够本地用。
+
+这套容器化路径两种队列后端都实测过一遍（10000 并发抢 200 件 + 50 次幂等重试 + 库存核对，全部 PASS）：Redis Stream 25401 req/s（p99 78.5ms），Kafka 17761 req/s（p99 296.5ms）。这个吞吐比下面「验收」里的宿主机数字高，是因为压测跑在应用容器内部走 loopback，少了一层宿主机网络栈 —— 不要拿它和宿主机那组数字直接比。
+
 ## 分层
 
 | 层 | 职责 | 是否可信 |

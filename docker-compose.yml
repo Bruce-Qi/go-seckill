@@ -1,9 +1,19 @@
+# 本地开发 / 验收用的一套依赖。生产不要用这个文件。
+#
+# 宿主机端口都可以用环境变量挪开 —— 开发机上 6379 / 3306 被别的项目常驻占着
+# 是常态，端口冲突不该逼着人改仓库里的文件：
+#   SK_REDIS_PORT=16379 SK_MYSQL_PORT=13307 docker compose up -d redis mysql
+# 容器之间走的是 compose 网络内的服务名和容器端口（redis:6379、mysql:3306、
+# kafka:9094），不受这几个变量影响。
+#
+# 注意：如果你用 -f 叠加 override 文件来改端口，ports 的合并规则是"追加"而不是
+# "替换"，必须写 `ports: !override [...]`，否则两个端口都会去绑，照样冲突。
 services:
   redis:
     image: redis:7-alpine
     # appendonly 必须开：Redis 是库存的准实时真相，丢数据会触发按数据库重建
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
-    ports: ["6379:6379"]
+    ports: ["${SK_REDIS_PORT:-6379}:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -17,7 +27,7 @@ services:
       MYSQL_DATABASE: seckill
       MYSQL_USER: seckill
       MYSQL_PASSWORD: seckill
-    ports: ["3306:3306"]
+    ports: ["${SK_MYSQL_PORT:-3306}:3306"]
     volumes:
       - ./deploy/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
     healthcheck:
@@ -43,7 +53,10 @@ services:
       # 网络里的容器（kafka:9094）。只配一个的话，容器里连 kafka:9092 会被 broker
       # 告知"去连 127.0.0.1:9092"，结果连到容器自己身上。
       KAFKA_CFG_LISTENERS: "INTERNAL://:9094,EXTERNAL://:9092,CONTROLLER://:9093"
-      KAFKA_CFG_ADVERTISED_LISTENERS: "INTERNAL://kafka:9094,EXTERNAL://127.0.0.1:9092"
+      # EXTERNAL 必须报宿主机实际映射到的端口，所以跟着 SK_KAFKA_PORT 一起变 ——
+      # 报错了客户端会被指引到一个连不上的端口，而且报错发生在元数据握手之后，
+      # 现象是"连上了但发不出去"，很难查。
+      KAFKA_CFG_ADVERTISED_LISTENERS: "INTERNAL://kafka:9094,EXTERNAL://127.0.0.1:${SK_KAFKA_PORT:-9092}"
       KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
       KAFKA_CFG_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
       KAFKA_CFG_INTER_BROKER_LISTENER_NAME: "INTERNAL"
@@ -53,7 +66,7 @@ services:
       KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
       KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       ALLOW_PLAINTEXT_LISTENER: "yes"
-    ports: ["9092:9092"]
+    ports: ["${SK_KAFKA_PORT:-9092}:9092"]
     healthcheck:
       test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1"]
       interval: 5s
@@ -83,7 +96,7 @@ services:
       # 本地默认值，生产必须从环境注入真随机值。
       # 留空不是"不鉴权"而是"/admin 整组锁死"，见 README「运维接口的鉴权」。
       SK_ADMIN_TOKEN: "${SK_ADMIN_TOKEN:-dev-only-not-a-secret}"
-    ports: ["8080:8080"]
+    ports: ["${SK_HTTP_PORT:-8080}:8080"]
     depends_on:
       redis:
         condition: service_healthy
