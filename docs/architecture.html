@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>轻量级秒杀系统 — 架构设计</title>
+<link rel="stylesheet" href="print.css"></head>
+<body>
+
+<div class="rule"></div>
+<h1>轻量级秒杀 / 限时抢购系统 · 架构设计</h1>
+<p class="lead"><strong>一句话主张：库存扣减只发生在 Redis 的一段 Lua 脚本里，MySQL 永远不参与并发竞争，只做事实记录和对账基准。</strong></p>
+<p class="meta">方向：电商核心 · 高并发交易　|　实现：Go 1.23 · Redis 7 · Redis Stream / Kafka 3.7 · MySQL 8.0</p>
+
+<h2>一、分层架构</h2>
+<figure><svg width="100%" viewBox="0 0 680 626" role="img"><title>秒杀系统分层架构</title><desc>自上而下五层：客户端、接入层、秒杀应用层、Redis 缓存层、消息队列、MySQL 存储与对账任务。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+
+<g class="node c-gray">
+<rect x="220" y="40" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="58" text-anchor="middle" dominant-baseline="central">客户端 App</text>
+<text class="ts" x="340" y="78" text-anchor="middle" dominant-baseline="central">按钮防重 · 抢购 token</text></g>
+<line x1="340" y1="96" x2="340" y2="128" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-gray">
+<rect x="50" y="134" width="180" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="140" y="152" text-anchor="middle" dominant-baseline="central">网关限流</text>
+<text class="ts" x="140" y="172" text-anchor="middle" dominant-baseline="central">令牌桶 · 排队</text></g>
+<g class="node c-gray">
+<rect x="250" y="134" width="180" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="152" text-anchor="middle" dominant-baseline="central">风控拦截</text>
+<text class="ts" x="340" y="172" text-anchor="middle" dominant-baseline="central">黑名单 · 频次</text></g>
+<g class="node c-gray">
+<rect x="450" y="134" width="180" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="540" y="152" text-anchor="middle" dominant-baseline="central">CDN 静态化</text>
+<text class="ts" x="540" y="172" text-anchor="middle" dominant-baseline="central">活动页不回源</text></g>
+<line x1="340" y1="190" x2="340" y2="222" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+<rect x="50" y="228" width="180" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="140" y="246" text-anchor="middle" dominant-baseline="central">活动校验</text>
+<text class="ts" x="140" y="266" text-anchor="middle" dominant-baseline="central">时间窗 · 限购</text></g>
+<g class="node c-purple">
+<rect x="250" y="228" width="180" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="246" text-anchor="middle" dominant-baseline="central">幂等去重</text>
+<text class="ts" x="340" y="266" text-anchor="middle" dominant-baseline="central">requestId 唯一</text></g>
+<g class="node c-purple">
+<rect x="450" y="228" width="180" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="540" y="246" text-anchor="middle" dominant-baseline="central">本地库存桶</text>
+<text class="ts" x="540" y="266" text-anchor="middle" dominant-baseline="central">单机预分配</text></g>
+<line x1="340" y1="284" x2="340" y2="316" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-teal">
+<rect x="90" y="322" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="340" text-anchor="middle" dominant-baseline="central">Redis 库存</text>
+<text class="ts" x="220" y="360" text-anchor="middle" dominant-baseline="central">Lua 原子扣减 · 限购</text></g>
+<g class="node c-teal">
+<rect x="370" y="322" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="500" y="340" text-anchor="middle" dominant-baseline="central">Redis 幂等记录</text>
+<text class="ts" x="500" y="360" text-anchor="middle" dominant-baseline="central">请求号 到 订单号</text></g>
+<line x1="340" y1="378" x2="340" y2="410" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-amber">
+<rect x="140" y="416" width="400" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="434" text-anchor="middle" dominant-baseline="central">消息队列</text>
+<text class="ts" x="340" y="454" text-anchor="middle" dominant-baseline="central">异步下单 · 延迟取消</text></g>
+<line x1="340" y1="472" x2="340" y2="504" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-blue">
+<rect x="90" y="510" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="528" text-anchor="middle" dominant-baseline="central">MySQL 主库</text>
+<text class="ts" x="220" y="548" text-anchor="middle" dominant-baseline="central">订单 · 库存流水</text></g>
+<g class="node c-blue">
+<rect x="370" y="510" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="500" y="528" text-anchor="middle" dominant-baseline="central">对账任务</text>
+<text class="ts" x="500" y="548" text-anchor="middle" dominant-baseline="central">缓存与库存校准</text></g>
+
+<text class="ts" x="340" y="600" text-anchor="middle">灰 接入 · 紫 应用 · 青 缓存 · 琥珀 消息 · 蓝 存储</text>
+</svg>
+<figcaption>图 1　自上而下六层。灰色是不可信的前置挡板，紫色是应用层，蓝色是唯一的扣减决策点，琥珀色是异步落库，青色是最终真相与对账。</figcaption>
+</figure>
+
+<p>每一层都要回答一个问题：<strong>它说的话可不可信</strong>。不可信的层只允许把请求挡掉（代价是少卖），不允许放行超过库存的请求。</p>
+
+<table>
+<tr><th style="width:26%">层</th><th style="width:44%">职责</th><th>可信度</th></tr>
+<tr><td>网关 / CDN</td><td>静态化、单用户令牌桶、并发闸门</td><td class="meta">—</td></tr>
+<tr><td>本地库存桶（进程内）</td><td>前置挡板，只在多实例部署下启用</td><td class="warn">不可信，允许少卖</td></tr>
+<tr><td>本地售罄熔断（进程内）</td><td>确认卖空后不再触碰多 key 的 Lua</td><td class="warn">由 Redis 确认后才打开</td></tr>
+<tr><td><strong>Redis Hash + Lua</strong></td><td><strong>唯一的库存扣减决策点</strong></td><td class="ok">准实时真相</td></tr>
+<tr><td>Redis Stream / Kafka</td><td>下单消息队列，<code>SK_QUEUE</code> 切换，两边都只保证至少一次投递</td><td class="meta">—</td></tr>
+<tr><td>Redis ZSET</td><td>本地消息表 + 延迟取消登记，和扣减在同一个 Lua 里原子写入</td><td class="meta">—</td></tr>
+<tr><td>MySQL</td><td>订单、库存流水；唯一索引是防超卖的最后一道物理防线</td><td class="ok">最终真相</td></tr>
+</table>
+
+<div class="note"><strong>为什么不用分布式锁：</strong>Redis 单线程执行 Lua 本身就是互斥的。用锁的话，「拿到锁 → 读库存 → 判断 → 写回 → 放锁」中间任何一步失败都会留下中间态；一段 Lua 不存在「幂等键占了但库存没扣」这种状态。</div>
+
+<div class="page"></div>
+<h2>二、下单热路径</h2>
+<figure><svg width="100%" viewBox="0 0 680 620" role="img"><title>抢购下单主链路</title><desc>请求依次经过幂等查重、本地库存桶、Redis Lua 原子扣减，成功后写幂等记录并投递消息队列，最终异步落库为待支付订单；三处失败分别返回原订单号、售罄与库存不足。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+
+<g class="node c-gray">
+<rect x="100" y="40" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="58" text-anchor="middle" dominant-baseline="central">抢购请求</text>
+<text class="ts" x="220" y="78" text-anchor="middle" dominant-baseline="central">用户 · 活动 · 请求号</text></g>
+<line x1="220" y1="96" x2="220" y2="128" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+<rect x="100" y="134" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="152" text-anchor="middle" dominant-baseline="central">幂等查重</text>
+<text class="ts" x="220" y="172" text-anchor="middle" dominant-baseline="central">请求号是否已处理</text></g>
+<line x1="340" y1="162" x2="398" y2="162" class="arr" marker-end="url(#arrow)"/>
+<g class="node c-teal">
+<rect x="400" y="134" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="520" y="152" text-anchor="middle" dominant-baseline="central">命中则直接返回</text>
+<text class="ts" x="520" y="172" text-anchor="middle" dominant-baseline="central">同一订单号</text></g>
+<line x1="220" y1="190" x2="220" y2="222" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+<rect x="100" y="228" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="246" text-anchor="middle" dominant-baseline="central">本地库存桶</text>
+<text class="ts" x="220" y="266" text-anchor="middle" dominant-baseline="central">单机配额 · 无锁</text></g>
+<line x1="340" y1="256" x2="398" y2="256" class="arr" marker-end="url(#arrow)"/>
+<g class="node c-red">
+<rect x="400" y="228" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="520" y="246" text-anchor="middle" dominant-baseline="central">售罄快速失败</text>
+<text class="ts" x="520" y="266" text-anchor="middle" dominant-baseline="central">不打到 Redis</text></g>
+<line x1="220" y1="284" x2="220" y2="316" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+<rect x="100" y="322" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="340" text-anchor="middle" dominant-baseline="central">Redis Lua 扣减</text>
+<text class="ts" x="220" y="360" text-anchor="middle" dominant-baseline="central">库存与限购同脚本</text></g>
+<line x1="340" y1="350" x2="398" y2="350" class="arr" marker-end="url(#arrow)"/>
+<g class="node c-red">
+<rect x="400" y="322" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="520" y="340" text-anchor="middle" dominant-baseline="central">业务错误码</text>
+<text class="ts" x="520" y="360" text-anchor="middle" dominant-baseline="central">售罄 · 超限购</text></g>
+<line x1="220" y1="378" x2="220" y2="410" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+<rect x="100" y="416" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="434" text-anchor="middle" dominant-baseline="central">占位并投递消息</text>
+<text class="ts" x="220" y="454" text-anchor="middle" dominant-baseline="central">预生成订单号</text></g>
+<line x1="220" y1="472" x2="220" y2="504" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-blue">
+<rect x="100" y="510" width="240" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="220" y="528" text-anchor="middle" dominant-baseline="central">异步落库</text>
+<text class="ts" x="220" y="548" text-anchor="middle" dominant-baseline="central">订单状态 待支付</text></g>
+
+<text class="ts" x="340" y="596" text-anchor="middle">紫 主链路 · 青 幂等返回 · 红 业务拒绝 · 蓝 持久化</text>
+</svg>
+<figcaption>图 2　一次抢购请求的完整路径。粗线是同步链路（用户等的那段），虚线之后是异步落库。</figcaption>
+</figure>
+
+<h3>关键顺序：订单号在扣减之前生成</h3>
+<p>发号器先出号，再带着这个号去执行扣减 Lua。所以同一个 <code>request_id</code> 的任何一次重试，拿到的都是同一个订单号 —— 幂等不是靠「查一下有没有重复」实现的，而是靠「重复请求根本算不出第二个号」。</p>
+
+<h3>一次 Lua 里做完六件事</h3>
+<ol>
+<li>查幂等记录（命中就直接返回首次的订单号）</li>
+<li>查限购（同一用户在本活动已买数量）</li>
+<li>查库存</li>
+<li>扣减库存</li>
+<li>写本地消息表占位（ZSET：订单号 → 占位时间）</li>
+<li>登记延迟取消（ZSET：订单号 → 应取消时间）</li>
+</ol>
+<p>六件事要么全成要么全不成。<strong>因此「扣了库存但没留下痕迹」这种状态在物理上不存在</strong>，这是后面所有补偿逻辑成立的前提。</p>
+
+<div class="page"></div>
+<h2>三、库存补偿与对账</h2>
+<figure><svg width="100%" viewBox="0 0 680 552" role="img"><title>库存回补与对账链路</title><desc>库存预扣成功后生成待支付订单并发出延迟消息；支付成功则库存确认不回补，超时未支付则订单取消并回补 Redis 与本地库存桶；对账任务以订单表为准校准缓存库存。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+
+<g class="node c-purple">
+<rect x="190" y="40" width="300" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="58" text-anchor="middle" dominant-baseline="central">库存预扣成功</text>
+<text class="ts" x="340" y="78" text-anchor="middle" dominant-baseline="central">缓存已占 · 订单未落库</text></g>
+<line x1="340" y1="96" x2="340" y2="128" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+<rect x="190" y="134" width="300" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="152" text-anchor="middle" dominant-baseline="central">订单 待支付</text>
+<text class="ts" x="340" y="172" text-anchor="middle" dominant-baseline="central">同时发出延迟取消消息</text></g>
+<line x1="320" y1="190" x2="190" y2="236" class="arr" marker-end="url(#arrow)"/>
+<line x1="360" y1="190" x2="490" y2="236" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-teal">
+<rect x="50" y="242" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="180" y="260" text-anchor="middle" dominant-baseline="central">支付成功</text>
+<text class="ts" x="180" y="280" text-anchor="middle" dominant-baseline="central">回调或主动查单</text></g>
+<g class="node c-amber">
+<rect x="370" y="242" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="500" y="260" text-anchor="middle" dominant-baseline="central">超时未支付</text>
+<text class="ts" x="500" y="280" text-anchor="middle" dominant-baseline="central">订单置为已取消</text></g>
+<line x1="180" y1="298" x2="180" y2="330" class="arr" marker-end="url(#arrow)"/>
+<line x1="500" y1="298" x2="500" y2="330" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-teal">
+<rect x="50" y="336" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="180" y="354" text-anchor="middle" dominant-baseline="central">库存确认</text>
+<text class="ts" x="180" y="374" text-anchor="middle" dominant-baseline="central">缓存无需变更</text></g>
+<g class="node c-amber">
+<rect x="370" y="336" width="260" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="500" y="354" text-anchor="middle" dominant-baseline="central">回补库存</text>
+<text class="ts" x="500" y="374" text-anchor="middle" dominant-baseline="central">缓存与本地桶归还</text></g>
+<line x1="180" y1="392" x2="300" y2="434" class="arr" marker-end="url(#arrow)"/>
+<line x1="500" y1="392" x2="420" y2="434" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-gray">
+<rect x="110" y="440" width="460" height="56" rx="8" stroke-width="0.5"/>
+<text class="th" x="340" y="458" text-anchor="middle" dominant-baseline="central">对账任务</text>
+<text class="ts" x="340" y="478" text-anchor="middle" dominant-baseline="central">以订单表为准校准缓存库存</text></g>
+
+<text class="ts" x="340" y="528" text-anchor="middle">紫 预扣 · 青 支付成功 · 琥珀 超时回补 · 灰 兜底对账</text>
+</svg>
+<figcaption>图 3　三条补偿路径：投递失败重投、落库失败重投、超过死线回补库存并作废。</figcaption>
+</figure>
+
+<h3>对账是双向判定，不是「对不上就修」</h3>
+<table>
+<tr><th style="width:30%">偏差方向</th><th style="width:22%">含义</th><th>处理</th></tr>
+<tr><td><code>redis.sold &gt;= db</code></td><td class="ok">安全方向<br><span class="meta">缓存多扣 = 少卖</span></td><td>只告警，不动数据。多扣几件不会造成业务事故，贸然「修正」反而可能放行超额请求</td></tr>
+<tr><td><code>redis.sold &lt; db</code></td><td class="bad">危险方向<br><span class="meta">继续放行就会超卖</span></td><td>立刻以数据库为准重建缓存</td></tr>
+</table>
+<p>活动结束后再强校准一次，释放在途占位造成的幽灵库存。Redis 丢数据（主从切换、未开持久化）时不相信内存里的残值，用「总库存 − 数据库有效订单数」重建。</p>
+
+<div class="note"><strong>贯穿全局的一条约束：所有降级只允许向「少卖」方向偏移，绝不向「超卖」方向偏移。</strong><br>
+这条约束决定了很多看起来反直觉的选择：Redis 挂了就直接返回「服务繁忙」而不是退化到数据库扣库存；本地桶还没初始化时一律放行（一道还不知道库存是多少的闸门不能先把请求拦死）；运维接口漏配密钥时锁死而不是放开。</div>
+
+</body></html>

@@ -1,0 +1,91 @@
+services:
+  redis:
+    image: redis:7-alpine
+    # appendonly 必须开：Redis 是库存的准实时真相，丢数据会触发按数据库重建
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: seckill
+      MYSQL_USER: seckill
+      MYSQL_PASSWORD: seckill
+    ports: ["3306:3306"]
+    volumes:
+      - ./deploy/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # KRaft 单节点 Kafka，只为本地跑通 SK_QUEUE=kafka 用。
+  # 生产至少 3 broker + RF=3，否则 acks=all 退化成单副本，宕一台就丢消息。
+  #
+  # 镜像用的是 bitnamilegacy：2025 年 8 月 Bitnami 把免费目录下架，
+  # docker.io/bitnami/kafka:3.7 已经解析不到，旧镜像搬去了 bitnamilegacy/。
+  # 这是个归档仓库，不再更新，随时可能消失 —— 本地开发够用，
+  # 但要长期维护应该换成官方 apache/kafka（环境变量名不一样，得一起改）。
+  kafka:
+    image: bitnamilegacy/kafka:3.7
+    environment:
+      KAFKA_CFG_NODE_ID: "1"
+      KAFKA_CFG_PROCESS_ROLES: "broker,controller"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      # 两个对外监听器：EXTERNAL 给宿主机（127.0.0.1:9092），INTERNAL 给 compose
+      # 网络里的容器（kafka:9094）。只配一个的话，容器里连 kafka:9092 会被 broker
+      # 告知"去连 127.0.0.1:9092"，结果连到容器自己身上。
+      KAFKA_CFG_LISTENERS: "INTERNAL://:9094,EXTERNAL://:9092,CONTROLLER://:9093"
+      KAFKA_CFG_ADVERTISED_LISTENERS: "INTERNAL://kafka:9094,EXTERNAL://127.0.0.1:9092"
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      # 关掉自动建 topic：分区数必须由 EnsureTopic 显式决定
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+    ports: ["9092:9092"]
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # 应用本体。默认不启动 —— `docker compose up -d redis mysql` 只拉依赖，
+  # 本机 go run 连上去开发；要一键跑全套用：
+  #   docker compose --profile app up -d --build
+  #
+  # 故意不写 restart 策略：这是本地开发用的 compose，不该在重启机器后
+  # 自己悄悄起来占端口。
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+    image: go-seckill:local
+    environment:
+      SK_HTTP_ADDR: ":8080"
+      SK_STORE: "mysql"
+      SK_MYSQL_DSN: "seckill:seckill@tcp(mysql:3306)/seckill?parseTime=true&charset=utf8mb4&loc=Local"
+      SK_REDIS_ADDR: "redis:6379"
+      # 换 Kafka：SK_QUEUE=kafka docker compose --profile app up -d kafka app
+      # 注意走 9094（INTERNAL 监听器），不是宿主机用的 9092
+      SK_QUEUE: "${SK_QUEUE:-redis}"
+      SK_KAFKA_BROKERS: "kafka:9094"
+      # 本地默认值，生产必须从环境注入真随机值。
+      # 留空不是"不鉴权"而是"/admin 整组锁死"，见 README「运维接口的鉴权」。
+      SK_ADMIN_TOKEN: "${SK_ADMIN_TOKEN:-dev-only-not-a-secret}"
+    ports: ["8080:8080"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy

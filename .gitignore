@@ -1,0 +1,11 @@
+# 构建产物
+/bin/
+/dist/
+seckill
+bench
+
+# 本地环境
+.env
+.DS_Store
+
+# 文档的中间产物不忽略：docs/*.pdf 是交付物，要进仓库

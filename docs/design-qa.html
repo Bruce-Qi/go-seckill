@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>轻量级秒杀系统 — 题目与设计问答</title>
+<link rel="stylesheet" href="print.css"></head>
+<body>
+
+<div class="rule"></div>
+<h1>轻量级秒杀 / 限时抢购系统 · 题目与设计问答</h1>
+<p class="lead">题目要求「设计中必须回答」的五个问题，逐条作答；每条先给结论，再说为什么这样选、代价是什么。最后一节是五条验收标准的实测证据。</p>
+<p class="meta">实现：Go 1.23 · Redis 7 · Redis Stream / Kafka 3.7 · MySQL 8.0　|　代码与压测结果见仓库 README</p>
+
+<h2>一、题目原文</h2>
+
+<h3>业务背景</h3>
+<p>社交电商 App 每场限时抢购有几百个 SKU，开场瞬间的请求量是日常的百倍以上。业务最怕两件事：<strong>库存超卖</strong>，以及<strong>系统被瞬时流量打垮</strong>。</p>
+
+<h3>考察点</h3>
+<p>缓存与数据库的一致性、限流削峰、幂等设计。AI 很容易生成一段「看起来能跑」的扣库存代码，真正的分水岭是<strong>有没有主动识别出并发下的超卖风险</strong>。</p>
+
+<h3>要实现的功能</h3>
+<ol>
+<li>活动与商品管理：活动时间窗、限购数量、总库存</li>
+<li>抢购下单：校验活动状态与限购、扣减库存、生成订单</li>
+<li>订单查询：用户能看到自己的订单及状态（待支付 / 已支付 / 已取消）</li>
+<li>超时未支付自动取消并回补库存</li>
+<li>一个最小的运营接口：创建活动、查询剩余库存</li>
+</ol>
+
+<h3>设计中必须回答的问题</h3>
+<ol>
+<li>库存扣减发生在哪一层？缓存与数据库如何保持一致，出现不一致时怎么兜底？</li>
+<li>如何保证不超卖？同一用户重复点击或客户端重试时，如何保证幂等？</li>
+<li>限流和削峰的策略是什么？阈值依据是什么，而不是拍一个数字。</li>
+<li>扣减成功但下单失败、或支付回调丢失时，如何回滚或补偿？要不要对账？</li>
+<li>依赖（缓存、消息队列、数据库）不可用时如何降级？数据会退化成什么状态？</li>
+</ol>
+
+<h3>验收标准</h3>
+<ol>
+<li>用压测脚本模拟 N 个并发请求抢 M 件库存（N 远大于 M），结果不超卖，有效订单数不超过库存数</li>
+<li>同一用户重复请求只产生一个有效订单，重复请求返回一致结果</li>
+<li>活动未开始、已结束、库存不足时，接口返回明确的业务错误，而不是 500</li>
+<li>单元测试覆盖并发扣减与幂等两类场景</li>
+<li>服务重启后数据仍然正确，不依赖内存状态</li>
+</ol>
+
+<div class="page"></div>
+<h2>二、五个必答问题</h2>
+
+<div class="q">Q1　库存扣减发生在哪一层？缓存与数据库如何保持一致，出现不一致时怎么兜底？</div>
+
+<p class="a-head">结论</p>
+<p>扣减<strong>只</strong>发生在 Redis 的一段 Lua 脚本里，这是全系统唯一的决策点。MySQL 永远不参与并发竞争，只做事实记录和对账基准。两者<strong>不追求强一致，只保证偏差方向可控</strong>。</p>
+
+<p class="a-head">为什么不放在数据库</p>
+<p>数据库行锁在开场瞬间会把几万个请求串行化在同一行上，连接池先被打满，接着拖垮整个库 —— 而这个库还承载着订单、用户、支付。把最热的竞争点放在最贵的资源上，是秒杀最常见的死法。Redis 单线程执行 Lua 天然互斥，一次扣减是一次网络往返加几微秒的脚本执行。</p>
+
+<p class="a-head">一致性靠什么成立</p>
+<p>关键不在「事后同步」，而在于<strong>不产生需要同步的中间态</strong>。扣减脚本一次性完成六件事：查幂等记录、查限购、查库存、扣减、写本地消息表占位、登记延迟取消。要么全成要么全不成，所以<strong>「扣了库存但没留下痕迹」这个状态在物理上不存在</strong>。此后 Redis 里的占位记录就是一张待办清单，落库失败不丢单，只是晚一点。</p>
+
+<p class="a-head">偏差兜底：双向判定，不是「对不上就修」</p>
+<table>
+<tr><th style="width:26%">偏差方向</th><th style="width:20%">含义</th><th>处理</th></tr>
+<tr><td><code>redis.sold &gt;= db</code></td><td class="ok">安全方向</td><td>缓存多扣 = 少卖。只告警，不动数据 —— 贸然「修正」反而可能把在途订单的占位抹掉，放行超额请求</td></tr>
+<tr><td><code>redis.sold &lt; db</code></td><td class="bad">危险方向</td><td>继续放行就会超卖。立刻以数据库为准重建缓存</td></tr>
+</table>
+<p>活动结束后再强校准一次，释放在途占位造成的幽灵库存。Redis 丢数据（主从切换、未开持久化）时<strong>不相信内存里的残值</strong>，用「总库存 − 数据库有效订单数」重建。</p>
+
+<div class="note"><strong>这里的取舍：</strong>放弃「缓存和数据库永远相等」，换「偏差只会偏向少卖」。前者在异步落库的架构里做不到，硬做就得引入分布式事务；后者用一个定时对账就够，而且业务上可接受 —— 少卖几件可以补货，超卖一件就要赔付。</div>
+
+<div class="q">Q2　如何保证不超卖？重复点击 / 客户端重试时如何保证幂等？</div>
+
+<p class="a-head">不超卖：三道锁，层层收紧</p>
+<ol>
+<li><strong>Redis Lua 原子扣减</strong>（<code>internal/cache/script.go</code>）—— 判定和扣减在同一次执行里，不存在「查到有货」和「扣减」之间被插队的窗口。不需要分布式锁：锁的「拿锁 → 读 → 判断 → 写 → 放锁」每一步都可能失败并留下中间态，一段 Lua 没有中间态。</li>
+<li><strong>消费侧落库前二次校验</strong> —— 异步落库时再对一次活动状态和限购。</li>
+<li><strong>数据库唯一索引</strong> <code>UNIQUE(activity_id, user_id, seq)</code> —— 限购 N 件时，同一用户在同一活动内<strong>物理上</strong>最多只能有 N 行。前两道都是逻辑防线，只有这道是物理防线：代码写错了它也拦得住。</li>
+</ol>
+
+<p class="a-head">幂等：订单号在扣减之前生成</p>
+<p>这是整个幂等设计的支点。发号器（<code>internal/idgen</code>）先出号，再带着号去扣减。所以同一个 <code>request_id</code> 的任何一次重试，<strong>算出来的都是同一个订单号</strong> —— 幂等不是靠「查一下有没有重复」兜住的，而是靠「重复请求根本产生不了第二个号」。</p>
+
+<p class="a-head">幂等记录在三条路径上都被尊重</p>
+<ul>
+<li><strong>正常路径</strong>：Lua 第一行就查幂等记录，命中直接返回首次结果</li>
+<li><strong>被单用户令牌桶拦下</strong>：先查一次幂等记录再决定限流，<span class="warn">否则用户的重试会被误判成「请求过于频繁」</span> —— 他明明已经抢到了，却被告知手速太快</li>
+<li><strong>售罄熔断已打开</strong>：同样先查幂等记录，不能因为活动卖完了就把<strong>已经抢到的人</strong>也一起回绝</li>
+</ul>
+<p>另外两类重复：消息重复消费靠订单表唯一索引（<code>INSERT IGNORE</code> + 回读校验）；重复支付回调靠状态机 CAS，第二次幂等返回。</p>
+
+<div class="note"><strong>踩过的坑：</strong>发号器最初在同一毫秒内重启会原样重发上一个进程的订单号，而 <code>INSERT IGNORE</code> 把第二单静默吞掉 —— 库存扣了、订单凭空消失。现在发号器记住启动的那一毫秒、<strong>等时钟跨过它才开始发号</strong>，这是确定性的而不是靠概率；同时落库时回读校验，撞号直接报错让消息重投，而不是当成「已落库」。</div>
+
+<div class="page"></div>
+<div class="q">Q3　限流和削峰的策略是什么？阈值依据是什么？</div>
+
+<p class="a-head">结论：三层，每层的阈值来自不同的东西，没有一个是拍脑袋定的</p>
+<table>
+<tr><th style="width:24%">层</th><th style="width:30%">阈值</th><th>依据</th></tr>
+<tr><td>单用户令牌桶</td><td>1 req/s，突发 3</td><td><strong>按人的点击速率定，和系统容量无关。</strong>一个真人抢购时一秒点不了三次以上；这个阈值就算系统扩容十倍也不该改</td></tr>
+<tr><td>并发闸门 <code>MaxInflight</code></td><td>默认 2000</td><td>= 压测得到的单实例安全并发（P99 &lt; 100ms 时的并发数）× 实例数 × 安全系数。<strong>它是压测的产物，不是配置的起点</strong></td></tr>
+<tr><td>自适应过载保护</td><td>不设固定 QPS</td><td>并发 &gt; 最大完成速率 × 最小 RT 时判定过载（Little's 定律 / BBR 思路），阈值由系统自己在运行时算出来</td></tr>
+</table>
+
+<p class="a-head">削峰</p>
+<p>同步链路只做「扣减 + 占位」，落库整个移到消息队列后面。用户等的是一次 Redis 往返，不是一次数据库写入。本地库存桶和本地售罄熔断再挡掉一部分根本不用打到 Redis 的请求。</p>
+
+<p class="a-head">自适应保护默认是关闭的，这点要说清楚</p>
+<p>它写好了，但 <code>SK_ADAPTIVE=1</code> 才生效。原因是实测发现：在 RT 只有几十微秒的链路上，<code>maxComplete × minRT</code> 算出来的「所需并发」不到 1，会把本该放行的请求也刷掉，<strong>结果是少卖</strong>。所以它配了一个 <code>SK_ADAPTIVE_MIN_INFLIGHT</code> 下限兜底，而且必须先压测确认这个下限再打开。</p>
+<div class="note">一个默认开启、但在快链路上会误杀的保护，比没有这个保护更危险 —— 它会在最需要卖货的时刻悄悄拒绝用户，而监控上看起来「系统很健康」。</div>
+
+<div class="q">Q4　扣减成功但下单失败、或支付回调丢失时，如何回滚或补偿？要不要对账？</div>
+
+<p class="a-head">结论：要对账。但对账是最后一道，不是第一道</p>
+<p>前提还是 Q1 那句：本地消息表和库存扣减<strong>写在同一个 Lua 里</strong>，所以「扣了库存但没留下痕迹」不可能发生。剩下的都是「痕迹还在，只是还没落库」，按失败位置分三段补偿：</p>
+<table>
+<tr><th style="width:30%">失败位置</th><th>处理</th></tr>
+<tr><td>投递消息失败</td><td><strong>不回滚库存。</strong>对账任务扫到未落库的占位会重投 —— 此时回滚才危险：消息可能只是响应丢了，实际已经投出去了</td></tr>
+<tr><td>消费落库失败</td><td>不 ACK，留在 PEL 里由 <code>XAUTOCLAIM</code> 重投（Kafka 侧是水位回退重放）</td></tr>
+<tr><td>超过 <code>SK_PENDING_DEADLINE_SEC</code> 仍未落库</td><td>回补库存并作废。<strong>宁可少卖，也不让库存被幽灵订单永久占住</strong></td></tr>
+</table>
+
+<p class="a-head">重试不能无限重试：死信出口</p>
+<p>一条怎么都落不了库的消息（字段非法、依赖永久不可用），在 Kafka 下会卡死它身后整个分区。所以投满 <code>SK_MAX_ATTEMPTS</code> 次就转死信。三个细节：</p>
+<ul>
+<li><strong>先转投、确认落盘、再 ACK 原消息。</strong>顺序颠倒就是丢单 —— 先 ACK 再转投，万一转投失败，这条消息库存已扣、订单不存在、还没有任何痕迹。转投失败就什么都不做，让它继续卡着：<strong>卡住比丢单安全</strong></li>
+<li><strong>解不出来的消息不等次数耗尽，直接转死信</strong>，带着原始 body。重试 5 次结果一样，而「ACK 掉算了」等于把一笔已扣库存的订单悄悄丢掉</li>
+<li><strong>转死信只放过队列，不负责还库存。</strong>库存归对账任务，因为占位记录还在</li>
+</ul>
+<p>死信只提供查询（<code>GET /api/v1/admin/deadletters</code>），<strong>刻意不提供重投</strong>：消息进死信时对账任务很可能已经回补过库存、作废了订单，把它塞回队列中段就是拿一份「库存已经还回去了」的消息去建单 —— 凭空多卖一件。要补单必须重新走一次下单链路。</p>
+
+<p class="a-head">支付回调丢失：不依赖回调</p>
+<p>超时取消任务在取消之前<strong>强制查一次支付网关</strong>（<code>PaymentGateway</code> 接口）。查到已支付就补单，避免把已付款的订单误取消。只信回调的系统，在回调丢失时会把用户的钱和货一起弄丢。</p>
+
+<div class="page"></div>
+<div class="q">Q5　依赖不可用时如何降级？数据会退化成什么状态？</div>
+
+<p class="a-head">总原则：所有降级只允许向「少卖」方向偏移，绝不向「超卖」方向偏移</p>
+<table>
+<tr><th style="width:20%">依赖挂了</th><th style="width:42%">行为</th><th>数据退化成什么</th></tr>
+<tr><td>Redis</td><td>返回「服务繁忙」（1010），<strong>绝不退化到数据库扣库存</strong> —— 那只是把雪崩从缓存转移到核心库</td><td>活动不可用，但零超卖、零数据损坏，已成功的订单不受影响</td></tr>
+<tr><td>消息队列</td><td>库存已扣、消息表已占位，对账任务在队列恢复后补投</td><td>短时间内显示的剩余库存偏少（偏安全）</td></tr>
+<tr><td>单条消息永久失败</td><td>投满上限后转死信，队列继续前进；库存由对账任务回补</td><td>这一笔少卖，留下死信记录待人工处理</td></tr>
+<tr><td>MySQL</td><td>下单仍可成功；订单查询降级为「处理中」</td><td>恢复后批量落库</td></tr>
+<tr><td>本地桶 / 活动缓存</td><td>桶未初始化时<strong>一律放行</strong> —— 一道还不知道库存是多少的闸门不能先把请求拦死</td><td>少卖，可接受</td></tr>
+</table>
+
+<p class="a-head">这条原则在非显然的地方也要贯彻</p>
+<p>运维接口的鉴权就是一个例子：<strong>没配 <code>SK_ADMIN_TOKEN</code> 时整组 <code>/admin</code> 锁死，而不是放开</strong>。漏配环境变量是最常见的部署事故，而这些接口能建活动、能看到 <code>user_id</code> 和完整下单消息体 —— fail-open 一次就是一次数据泄露，fail-closed 一次只是运维自己进不去。安全上的「少卖」就是「宁可谁都进不去」。</p>
+
+<h2>三、验收标准与实测证据</h2>
+<p class="meta">Apple Silicon 单机，Colima 上的 Redis 7 / Kafka 3.7 / MySQL 8.0 容器，服务与压测同机。</p>
+
+<h3>① N ≫ M 并发不超卖</h3>
+<table>
+<tr><th>组合</th><th>吞吐</th><th>p50 / p95 / p99</th><th>成功 / 售罄</th><th>结论</th></tr>
+<tr><td>进程内 Redis 替身 + 内存订单库</td><td>10131 req/s</td><td>44.2 / 72.0 / 164.5 ms</td><td>200 / 9800</td><td class="ok">PASS</td></tr>
+<tr><td>真 Redis + Redis Stream + 内存库</td><td>11726 req/s</td><td>37.4 / 53.3 / 139.9 ms</td><td>200 / 9800</td><td class="ok">PASS</td></tr>
+<tr><td>真 Redis + 真 Kafka + 内存库</td><td>11513 req/s</td><td>37.9 / 64.1 / 155.8 ms</td><td>200 / 9800</td><td class="ok">PASS</td></tr>
+<tr><td>真 Redis + Redis Stream + 真 MySQL</td><td>10670 req/s</td><td>41.3 / 59.0 / 145.4 ms</td><td>200 / 9800</td><td class="ok">PASS</td></tr>
+<tr><td>同上，50000 并发抢 500 件</td><td>11748 req/s</td><td>79.6 / 111.9 / 204.5 ms</td><td>500 / 49500</td><td class="ok">PASS</td></tr>
+</table>
+<p>每一轮都是<strong>恰好等于</strong>库存，不是「不超过」—— 少卖一件也算没过。缓存已售 = 数据库有效订单，服务端零 ERROR 日志，压测后死信队列为空。50000 那轮数据库 501 行、501 个不同订单号，没有重号。</p>
+<p class="meta">并发从 500 提到 1000，吞吐封顶在 ~11.7k req/s、延迟线性翻倍，说明已压到单实例饱和点。单机单节点同机压测，这些数字只能横向对比几种组合，不能当容量规划用。</p>
+
+<h3>② 重复请求只产生一个有效订单</h3>
+<p>每轮压测第二阶段用同一个 <code>request_id</code> 连打 100 次（50000 那轮 200 次）：全部返回首次的订单号、<code>repeated=true</code>，该用户有效订单数 = 1。</p>
+
+<h3>③ 可预期的失败都是明确业务码，不是 500</h3>
+<table>
+<tr><th>场景</th><th>业务码</th><th>HTTP</th><th>场景</th><th>业务码</th><th>HTTP</th></tr>
+<tr><td>活动未开始</td><td>1003</td><td>200</td><td>活动不存在</td><td>1002</td><td>200</td></tr>
+<tr><td>活动已结束</td><td>1004</td><td>200</td><td>订单不存在</td><td>1008</td><td>200</td></tr>
+<tr><td>库存不足</td><td>1005</td><td>200</td><td>单用户限流</td><td>1007</td><td>200</td></tr>
+<tr><td>超过限购</td><td>1006</td><td>200</td><td>参数错误</td><td>1001</td><td><strong>400</strong></td></tr>
+</table>
+<p>限流那条正好印证了 Q3 的阈值依据：桶容量 3、每秒补 1，所以<strong>前 3 次放行、之后全部 1007</strong>。全程零 5xx。</p>
+
+<h3>④ 单元测试覆盖并发扣减与幂等</h3>
+<pre><code>TestConcurrentDeductNeverOversells   TestIdempotentSameRequestID
+TestPlaceOrderNeverOversells         TestPlaceOrderIdempotentOnRetry
+TestE2ENoOversellThroughHTTP         TestE2EIdempotentRetryThroughHTTP
+TestPerUserLimit                     TestRevertIsIdempotent
+TestPayIsIdempotentAndKeepsStock     TestCreateOrderUniqueUserSeqIsIdempotent
+TestE2ESurvivesProcessRestart        TestLocalBucketLimitsPerInstance</code></pre>
+<p>连上真 Kafka broker 跑全量：<strong>67 passed / 0 skipped</strong>，<code>-race</code> 同样干净。</p>
+
+<h3>⑤ 重启后仍然正确，不依赖内存状态</h3>
+<p>真 Redis + 真 MySQL，<code>kill -9</code> 掉进程（不给优雅退出的机会）再起新进程：</p>
+<ul>
+<li>库存不重置：重启前下掉 2 件（库存 3），重启后第 3 单成功、第 4 单 1005 售罄</li>
+<li>幂等记录跨进程有效：重放重启前的 <code>request_id</code>，拿回同一个订单号且 <code>repeated=true</code></li>
+<li>MySQL 里不多不少 3 条</li>
+</ul>
+
+<div class="page"></div>
+<h2>四、过程中被测试抓到的三个真问题</h2>
+<p class="lead">这一节是故意留的。它们都不是「写错一行」，而是设计里想当然的地方。</p>
+
+<h3>1　本地库存桶把「已抢完」误报成「请重试」</h3>
+<p>桶的配额等于剩余库存，<code>used</code> 却按在途请求计数 —— 于是它实际上成了一个<strong>按库存数量定大小的并发闸门</strong>：库存 200 件时，第 201 个并发请求就被挡下，哪怕前 200 个里有一半会失败。单实例下已关掉它，削峰交给本地售罄熔断；多实例下保留，并在拒绝时用一次 probe 区分「重试 / 真售罄 / 忙」。</p>
+
+<h3>2　同一毫秒内重启导致订单号撞车</h3>
+<p>雪花序列号每新一毫秒重置为 0，进程若在同一毫秒内重启，会原封不动地重发一遍重启前的订单号；而 <code>INSERT IGNORE</code> 把第二单静默吞掉 —— <strong>库存扣了，订单凭空消失</strong>。现在发号器记住启动的那一毫秒，等时钟跨过它才开始发号（最多等 1ms），本进程的 ID 必然落在上一个进程之后的毫秒里。</p>
+
+<h3>3　死信里的 attempts 在两种后端下含义差一</h3>
+<p>Kafka 侧记的是「这将是第几次投递」，而那一次已经决定不投了，所以 <code>SK_MAX_ATTEMPTS=5</code> 的消息在死信里写着 <code>attempts=6</code>（Redis 侧写 5）。<strong>消息实际投递次数一直是对的，错的只有死信里那个数字</strong> —— 运维照这个数去对配置，会以为上限没生效，然后去查一个根本不存在的问题。</p>
+<p>更要紧的是：两种后端的用例当时都只断言了 <code>reason</code> 和 body，<strong>没人断言这个字段</strong>，Redis 侧只是碰巧写对了。这个问题只有接上真 broker 跑集成用例才会暴露。</p>
+
+<div class="note">前两个是反复跑测试（<code>go test -count=8</code>）时暴露的，第三个只有接真依赖才会暴露。<strong>跑一遍全绿不代表没问题；全绿而且「没有外部依赖」更不代表。</strong></div>
+
+<h2>五、边界与刻意没做的事</h2>
+<ul>
+<li><strong>Kafka 的重试计数在 rebalance 或进程重启后归零</strong>（Redis 走 PEL，不受影响）。Kafka 没有地方存这个计数，代价是极端情况下毒消息被多投几轮，但不会不转</li>
+<li><strong>对账任务在 grace 期内会重投同一笔订单</strong>，所以真实重试预算是 <code>SK_MAX_ATTEMPTS × 重投轮数</code>，同一个订单号在死信里可能出现多条 —— 这是故意的，宁可多试几次也不要把一笔还有救的订单提前判死</li>
+<li><strong>单节点 Kafka 下 <code>acks=all</code> 退化成单副本</strong>，宕机即丢。compose 里的 Kafka 只用于本地跑通，生产至少 3 broker / RF=3 / <code>min.insync.replicas=2</code></li>
+<li><strong>运维接口只有一个共享密钥，没有多角色。</strong>这是运维面不是业务面，真要分权该放到网关上，而不是在这里长出一套 RBAC；也没有对鉴权失败做限流 —— 真要防爆破得在网关做，在这里补一个只会给人「已经防住了」的错觉</li>
+<li><strong>缓存与数据库一致性方案为自主设计</strong>：检索时 DeepWiki 对 go-zero 的 <code>cachedsql</code> 返回不可用，未找到可直接参考的实现</li>
+</ul>
+
+</body></html>

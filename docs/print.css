@@ -1,0 +1,58 @@
+/* 打印用样式：A4、中文字体栈、避免图被切断 */
+@page { size: A4; margin: 16mm 14mm 16mm 14mm; }
+
+* { box-sizing: border-box; }
+body {
+  font-family: "PingFang SC", "Hiragino Sans GB", "Heiti SC", "Microsoft YaHei", -apple-system, sans-serif;
+  font-size: 10.5pt; line-height: 1.62; color: #1e293b; margin: 0;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+h1 { font-size: 20pt; margin: 0 0 4pt; letter-spacing: -0.2pt; }
+h2 { font-size: 14pt; margin: 16pt 0 7pt; padding-bottom: 4pt;
+     border-bottom: 1.5pt solid #0f172a; break-after: avoid; }
+h3 { font-size: 11.5pt; margin: 11pt 0 4pt; color: #0f172a; break-after: avoid; }
+h4 { font-size: 10.5pt; margin: 10pt 0 4pt; color: #334155; break-after: avoid; }
+p, li { margin: 3pt 0; }
+ul, ol { padding-left: 18pt; margin: 4pt 0; }
+code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 9pt;
+       background: #f1f5f9; padding: 0.5pt 3pt; border-radius: 2pt; color: #0f172a; }
+pre { background: #f8fafc; border: 0.5pt solid #e2e8f0; border-left: 2.5pt solid #64748b;
+      padding: 7pt 9pt; border-radius: 3pt; font-size: 8.5pt; line-height: 1.5;
+      overflow: hidden; white-space: pre-wrap; break-inside: avoid; }
+pre code { background: none; padding: 0; font-size: 8.5pt; }
+
+table { width: 100%; border-collapse: collapse; margin: 7pt 0; font-size: 9pt; break-inside: avoid; }
+th, td { border: 0.5pt solid #cbd5e1; padding: 4pt 6pt; text-align: left; vertical-align: top; }
+th { background: #f1f5f9; font-weight: 600; color: #0f172a; }
+
+.lead { color: #475569; font-size: 10pt; margin: 0 0 14pt; }
+.meta { color: #64748b; font-size: 8.5pt; }
+.rule { height: 2.5pt; background: #0f172a; margin: 0 0 10pt; }
+.tag { display: inline-block; background: #0f172a; color: #fff; font-size: 8pt;
+       padding: 1.5pt 6pt; border-radius: 9pt; margin-right: 4pt; }
+.ok { color: #047857; font-weight: 600; }
+.warn { color: #b45309; font-weight: 600; }
+.bad { color: #b91c1c; font-weight: 600; }
+
+.note { background: #f8fafc; border-left: 2.5pt solid #0f172a; padding: 7pt 10pt;
+        margin: 8pt 0; font-size: 9.5pt; break-inside: avoid; }
+.q { background: #0f172a; color: #fff; padding: 7pt 10pt; border-radius: 3pt;
+     font-weight: 600; font-size: 10.5pt; margin: 18pt 0 8pt; break-after: avoid; }
+.a-head { font-weight: 600; color: #0f172a; margin: 7pt 0 3pt; }
+
+figure { margin: 0 auto 6pt; break-inside: avoid; max-width: 86%; }
+figure svg { width: 100%; height: auto; display: block; }
+figcaption { font-size: 8.5pt; color: #64748b; margin-top: 4pt; text-align: center; }
+.page { break-before: page; }
+
+/* 图里的节点与文字（原图只给了 class，样式在这里补） */
+.node rect { stroke-width: 1; }
+.c-gray   rect { fill: #f1f5f9; stroke: #94a3b8; }
+.c-blue   rect { fill: #dbeafe; stroke: #3b82f6; }
+.c-teal   rect { fill: #ccfbf1; stroke: #0d9488; }
+.c-amber  rect { fill: #fef3c7; stroke: #d97706; }
+.c-purple rect { fill: #ede9fe; stroke: #7c3aed; }
+.c-red    rect { fill: #fee2e2; stroke: #dc2626; }
+.th { font-size: 13px; font-weight: 600; fill: #0f172a; }
+.ts { font-size: 10.5px; fill: #475569; }
+.arr { stroke: #64748b; stroke-width: 1.4; fill: none; }
